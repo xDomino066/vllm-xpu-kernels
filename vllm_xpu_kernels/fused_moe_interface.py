@@ -283,6 +283,7 @@ class XpuFusedMoe:
         # Resolve aliases once so the activation-specific branches agree with
         # the op moe_activation_op() picks.
         act_name = canonical_activation(self.activation)
+        self._activation_name = act_name
         if act_name == "situ":
             import math
 
@@ -308,7 +309,8 @@ class XpuFusedMoe:
             self.activation,
             situ_beta=self.activation_situ_beta,
             situ_linear_beta=(-1.0 if self.activation_situ_linear_beta is None
-                              else self.activation_situ_linear_beta))
+                              else self.activation_situ_linear_beta),
+            swiglu_limit=self.gemm1_clamp_limit)
         self._update_inter_size()
 
         self.expert_map = expert_map
@@ -587,11 +589,12 @@ class XpuFusedMoe:
         if activation_hook is not None:
             activation_hook(gemm1_output, unpermuted_row_to_permuted_row)
 
-        # Apply swiglu_limit clamping before activation. The fused act+quant
-        # kernels of the block-scaled recipes clamp while reading gemm1_output,
-        # which saves two read-modify-write passes over it.
+        # SWIGLUSTEP applies its limit inside self.act_func. For other
+        # activations, the fused act+quant kernels can clamp while reading
+        # gemm1_output, saving two read-modify-write passes.
         clamp_limit = (self.gemm1_clamp_limit
-                       if self.gemm1_clamp_limit is not None
+                       if self._activation_name != "swiglustep"
+                       and self.gemm1_clamp_limit is not None
                        and self.gemm1_clamp_limit > 0 else None)
         clamp_in_act = (clamp_limit is not None and act_quant
                         and fused_act_quant_applies_swiglu_limit(

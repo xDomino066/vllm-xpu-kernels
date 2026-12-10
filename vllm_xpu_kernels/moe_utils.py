@@ -225,16 +225,21 @@ _MOE_ACTIVATION_OPS = {
 
 def moe_activation_op(activation,
                       situ_beta: float = 4.0,
-                      situ_linear_beta: float = 25.0):
+                      situ_linear_beta: float = 25.0,
+                      *,
+                      swiglu_limit: Optional[float] = None):
     """Return ``fn(out, gate_up)`` applying ``activation``.
 
-    SITU is the only op whose schema defaults (beta=1.0, linear_beta=-1.0)
-    differ from what fused MoE uses, so its betas are bound here.
+    SITU binds the betas configured by fused MoE.
+    SWIGLUSTEP applies its limit inside the activation, after SiLU.
     """
     act_name = canonical_activation(activation)
     op = _MOE_ACTIVATION_OPS.get(act_name)
     if op is None:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}.")
+    if (act_name == "swiglustep" and swiglu_limit is not None
+            and swiglu_limit > 0):
+        return functools.partial(op, limit=swiglu_limit)
     if act_name == "situ":
         return functools.partial(op,
                                  beta=situ_beta,
@@ -449,8 +454,10 @@ def dequant_wei(wei, wei_scale, recipe):
         return wei
 
 
-def ref_fused_moe_activation(act_output, gemm1_output, activation):
-    moe_activation_op(activation)(act_output, gemm1_output)
+def ref_fused_moe_activation(act_output, gemm1_output, activation, *,
+                            swiglu_limit: Optional[float] = None):
+    act_func = moe_activation_op(activation, swiglu_limit=swiglu_limit)
+    act_func(act_output, gemm1_output)
 
 
 def ref_fused_moe(recipe,
@@ -596,20 +603,24 @@ def ref_fused_moe(recipe,
         gemm1_output[offset:offset + n_tokens] = out_i
         offset += n_tokens
 
-    # Apply swiglu_limit clamping before activation
-    if gemm1_clamp_limit is not None and gemm1_clamp_limit > 0:
+    # SWIGLUSTEP applies its limit inside the activation.
+    act_name = canonical_activation(activation)
+    if (act_name != "swiglustep" and gemm1_clamp_limit is not None
+            and gemm1_clamp_limit > 0):
         gemm1_output[:, :inter_size].clamp_(max=gemm1_clamp_limit)
         gemm1_output[:, inter_size:].clamp_(min=-gemm1_clamp_limit,
                                             max=gemm1_clamp_limit)
 
     # ---- activation (unchanged from _apply_kernel) ----
-    inter_size_scale = 2 if canonical_activation(
-        activation) == "relu2_no_mul" else 1
+    inter_size_scale = 2 if act_name == "relu2_no_mul" else 1
     act_output = torch.empty(
         (num_moe_inputs, inter_size * inter_size_scale),
         dtype=compute_dtype,
         device=hidden_states.device)
-    ref_fused_moe_activation(act_output, gemm1_output, activation)
+    ref_fused_moe_activation(act_output,
+                             gemm1_output,
+                             activation,
+                             swiglu_limit=gemm1_clamp_limit)
 
     # ---- GEMM2: cutlass grouped GEMM replaced by torch matmul ----
     gemm2_output = torch.zeros((num_moe_inputs, hidden_size),
